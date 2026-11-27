@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/rocm6.4
+
+# Install in a Linux x86-64 virtual environment.
+torch==2.9.1+rocm6.4
+numpy
+opencv-python-headless
+pillow
+onnx
+onnxscript
+tqdm

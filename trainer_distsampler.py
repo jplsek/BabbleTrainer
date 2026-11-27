@@ -1,3 +1,4 @@
+import argparse
 import cv2
 import numpy as np
 import random
@@ -16,9 +17,23 @@ import time
 import json
 
 
-import torch_directml
+def select_training_device(require_rocm=False):
+    if sys.platform.startswith("linux") and torch.cuda.is_available():
+        # PyTorch uses the CUDA device API for both NVIDIA CUDA and AMD ROCm.
+        if not require_rocm or torch.version.hip:
+            return torch.device("cuda")
 
-device = torch_directml.device()
+    if require_rocm:
+        raise RuntimeError(
+            "ROCm training requires a ROCm-enabled PyTorch installation and an accessible AMD GPU."
+        )
+
+    if sys.platform == "win32":
+        import torch_directml
+
+        return torch_directml.device()
+
+    return torch.device("cpu")
 
 
 def calculate_row_pattern_consistency(image):
@@ -822,6 +837,7 @@ class CaptureDataset(Dataset):
         self.yaw_max   = float(max(yaws))
 
         self.aligned_frames_gaze = []
+        self.aligned_frames_expression_neutral = []
         self.aligned_frames_eyes_closed = []
         self.aligned_frames_eyes_squinted = []
         self.aligned_frames_eyes_wide = []
@@ -837,7 +853,12 @@ class CaptureDataset(Dataset):
 
             if is_gaze_frame:
                 self.aligned_frames_gaze.append(i)
-            elif routine_left_lid < 0.5 or routine_right_lid < 0.5:
+
+            # Held expressions can have valid gaze labels too. Free-expression frames
+            # have valid gaze but no expression labels, so don't use them as negatives.
+            if routine_state & FLAG_FREE_EXPRESSION:
+                continue
+            if routine_left_lid < 0.5 or routine_right_lid < 0.5:
                 self.aligned_frames_eyes_closed.append(i)
             elif routine_squint > 0.5:
                 self.aligned_frames_eyes_squinted.append(i)
@@ -845,6 +866,8 @@ class CaptureDataset(Dataset):
                 self.aligned_frames_eyes_wide.append(i)
             elif routine_brow_angry > 0.5:
                 self.aligned_frames_brow_raised.append(i)
+            elif is_gaze_frame:
+                self.aligned_frames_expression_neutral.append(i)
 
 
         # Guard against degenerate case (all equal)
@@ -860,6 +883,7 @@ class CaptureDataset(Dataset):
 
     def reset_use_counts(self):
         self.use_count_gaze = np.zeros((len(self.aligned_frames_gaze),), dtype=np.int64)
+        self.use_count_expression_neutral = np.zeros((len(self.aligned_frames_expression_neutral),), dtype=np.int64)
         self.use_count_closed = np.zeros((len(self.aligned_frames_eyes_closed),), dtype=np.int64)
         self.use_count_squint = np.zeros((len(self.aligned_frames_eyes_squinted),), dtype=np.int64)
         self.use_count_wide = np.zeros((len(self.aligned_frames_eyes_wide),), dtype=np.int64)
@@ -871,27 +895,32 @@ class CaptureDataset(Dataset):
     def get_next_gaze(self):
         target = np.argmin(self.use_count_gaze)
         self.use_count_gaze[target] += 1
-        return self.__getitem__(target)
+        return self[self.aligned_frames_gaze[target]]
+
+    def get_next_expression_neutral(self):
+        target = np.argmin(self.use_count_expression_neutral)
+        self.use_count_expression_neutral[target] += 1
+        return self[self.aligned_frames_expression_neutral[target]]
     
     def get_next_squint(self):
         target = np.argmin(self.use_count_squint)
         self.use_count_squint[target] += 1
-        return self.__getitem__(target)
+        return self[self.aligned_frames_eyes_squinted[target]]
 
     def get_next_closed(self):
         target = np.argmin(self.use_count_closed)
         self.use_count_closed[target] += 1
-        return self.__getitem__(target)
+        return self[self.aligned_frames_eyes_closed[target]]
     
     def get_next_wide(self):
         target = np.argmin(self.use_count_wide)
         self.use_count_wide[target] += 1
-        return self.__getitem__(target)
+        return self[self.aligned_frames_eyes_wide[target]]
     
     def get_next_angry(self):
         target = np.argmin(self.use_count_angry)
         self.use_count_angry[target] += 1
-        return self.__getitem__(target)
+        return self[self.aligned_frames_brow_raised[target]]
     
     def __getitem__(self, idx):
         # Extract data from the aligned frame
@@ -1147,7 +1176,7 @@ def batcher_wide_squeeze(train_loader):
         elif f > 0.8:
             return train_loader.get_next_angry()
         else:
-            return train_loader.get_next_gaze()
+            return train_loader.get_next_expression_neutral()
     elif f > 0.25:
         return train_loader.get_next_wide()
     else:
@@ -1163,7 +1192,7 @@ def batcher_brow(train_loader):
         elif f > 0.725:
             return train_loader.get_next_wide()
         else:
-            return train_loader.get_next_gaze()
+            return train_loader.get_next_expression_neutral()
         
     else:
         return train_loader.get_next_angry()
@@ -1176,17 +1205,14 @@ FLOAT_TO_INT_CONSTANT = 1
 # Flag definitions (matching flags.h)
 FLAG_GOOD_DATA = 1 << 30  # 1073741824
 FLAG_GAZE_DATA = 1 << 0
+FLAG_FREE_EXPRESSION = 1 << 1
 
 TRAINING = True
 
 # Optimized alignment parameters
 WIN_SIZE_MUL = 10  # Window size multiplier for perfect accuracy
 
-#DEVICE = #"mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-
-DEVICE = device#"cuda"
-
-MODEL_NAMES = ["gaze", "blink", "widesqueeze", "brow"]
+MODEL_NAMES = ["gaze and blink", "widesqueeze", "brow"]
 
 
 if __name__ == "__main__":
@@ -1396,12 +1422,8 @@ if __name__ == "__main__":
                 
             return torch.cat(outputs, dim=-1)
 
-    def train_model(models_left, models_right, decoder, train_loader, file, num_epochs=10, lr=5e-5, class_step=False, e_add = 0, e_total = 0, exp_stage=False, lrs=[], label_sizes=[], aug_levels=[]):
+    def train_model(models_left, models_right, decoder, train_loader, file, device, num_epochs=10, lr=5e-5, class_step=False, e_add = 0, e_total = 0, exp_stage=False, lrs=[], label_sizes=[], aug_levels=[]):
 
-        device = DEVICE#torch.device("cuda:0")
-        print(f"Using device: {device}", flush=True)
-        
-        #model = model.to(device)
         criterion = nn.MSELoss()
         
         
@@ -1414,8 +1436,8 @@ if __name__ == "__main__":
         #model.train()
         for model in models_left + models_right:
             model.train()
-        models_left = [ model.to(DEVICE) for model in models_left ]
-        models_right = [ model.to(DEVICE) for model in models_right ]
+        models_left = [ model.to(device) for model in models_left ]
+        models_right = [ model.to(device) for model in models_right ]
 
         optimizersL = [ optim.AdamW(list(models_left[e].parameters()), lr=lrs[e]) for e in range(len(models_left)) ]
         optimizersR = [ optim.AdamW(list(models_right[e].parameters()), lr=lrs[e]) for e in range(len(models_right)) ]
@@ -1449,7 +1471,14 @@ if __name__ == "__main__":
             return torch.stack(inputs_left, dim=0), torch.stack(inputs_right, dim=0), torch.stack(labels_left, dim=0), torch.stack(labels_right, dim=0), torch.stack(gaze_states, dim=0)
 
         def train_one_model(num_epochs, steps_per_epoch, model_idx, batcher_fn, file):
-            dataloader = DataLoader(DatasetWrapper(batcher_fn, num_epochs, 32, steps_per_epoch, file), batch_size=32, shuffle=True, num_workers=8, worker_init_fn=worker_init, pin_memory=True)
+            dataloader = DataLoader(
+                DatasetWrapper(batcher_fn, num_epochs, 32, steps_per_epoch, file),
+                batch_size=32,
+                shuffle=True,
+                num_workers=8,
+                worker_init_fn=worker_init,
+                pin_memory=device.type == "cuda",
+            )
             
             print("\nTraining %s:" % (MODEL_NAMES[model_idx]))
             optim_left = optimizersL[model_idx]
@@ -1479,11 +1508,11 @@ if __name__ == "__main__":
                     optim_left.zero_grad()
                     optim_right.zero_grad()
 
-                    predL = model_left(inputs_left.to(DEVICE))
-                    predR = model_right(inputs_right.to(DEVICE))
+                    predL = model_left(inputs_left.to(device))
+                    predR = model_right(inputs_right.to(device))
 
-                    loss = criterion(predL, labels_left[:, label_start_idx:label_end_idx].to(DEVICE))
-                    loss += criterion(predR, labels_right[:, label_start_idx:label_end_idx].to(DEVICE))
+                    loss = criterion(predL, labels_left[:, label_start_idx:label_end_idx].to(device))
+                    loss += criterion(predR, labels_right[:, label_start_idx:label_end_idx].to(device))
 
                     loss.backward()
 
@@ -1501,23 +1530,15 @@ if __name__ == "__main__":
                 total_time = time.time() - start_time
                 print(" - Epoch average: %.4f, time: %.1fs" % (all_loss / steps_per_epoch, total_time))
 
-        GAZE_EPOCHS = 32#48
-        SQWI_EPOCHS = 24#332
-        BROW_EPOCHS = 32# 32
-
-        print("\n=== Epoch %d/%d ===\n" % (1, 3), flush=True)
-        start = time.time()
-        train_one_model(GAZE_EPOCHS, EPOCH_SIZE, 0, batcher_gaze, file)
-        print("\nEpoch %d/%d completed in %.2fs. Average loss: %.6f\n" % (1,3, time.time() - start, 0), flush=True)
-        start = time.time()
-        print("\n=== Epoch %d/%d ===\n" % (2, 3), flush=True)
-        train_one_model(SQWI_EPOCHS, EPOCH_SIZE, 1, batcher_wide_squeeze, file)
-        print("\nEpoch %d/%d completed in %.2fs. Average loss: %.6f\n" % (2,3, time.time() - start, 0), flush=True)
-        start = time.time()
-        print("\n=== Epoch %d/%d ===\n" % (3, 3), flush=True)
-        train_one_model(BROW_EPOCHS, EPOCH_SIZE, 2, batcher_brow, file)
-        print("\nEpoch %d/%d completed in %.2fs. Average loss: %.6f\n" % (3,3, time.time() - start, 0), flush=True)
-        
+        stages = [(32, batcher_gaze), (24, batcher_wide_squeeze), (32, batcher_brow)]
+        stages = stages[:len(models_left)]
+        for model_idx, (epochs, batcher) in enumerate(stages):
+            stage = model_idx + 1
+            print(f"\n=== Epoch {stage}/{len(stages)} ===\n", flush=True)
+            start = time.time()
+            train_one_model(epochs, EPOCH_SIZE, model_idx, batcher, file)
+            elapsed = time.time() - start
+            print(f"\nEpoch {stage}/{len(stages)} completed in {elapsed:.2f}s. Average loss: 0.000000\n", flush=True)
 
         return models_left, models_right, epoch_losses, batch_losses
 
@@ -1525,33 +1546,62 @@ if __name__ == "__main__":
         return (similarity + 1) / 2
 
     def main():
+        parser = argparse.ArgumentParser(description="Train a Baballonia eye tracking model.")
+        parser.add_argument("capture_file")
+        parser.add_argument("output_file")
+        parser.add_argument("--require-rocm", action="store_true", help="Fail if an AMD GPU is unavailable.")
+        parser.add_argument("--require-expressions", action="store_true",
+                            help="Fail rather than export a gaze-and-blink-only model.")
+        args = parser.parse_args()
+
+        try:
+            device = select_training_device(require_rocm=args.require_rocm)
+        except RuntimeError as error:
+            parser.exit(1, f"{error}\n")
+
+        backend = str(device)
+        if device.type == "cuda":
+            api = "ROCm" if torch.version.hip else "CUDA"
+            backend = f"{api} ({torch.cuda.get_device_name(device)})"
+        print(f"Using device: {backend}", flush=True)
+
         # Set random seed for reproducibility
         torch.manual_seed(42)
         np.random.seed(42)
         random.seed(42)
         
-        model_L=[MicroChad(out_count=3),MicroChad(out_count=2),MicroChad(out_count=1)]
-        model_R=[MicroChad(out_count=3),MicroChad(out_count=2),MicroChad(out_count=1)]
-
-        trained_model_L = model_L
-        trained_model_R = model_R
-
         EPOCHS = 42
 
-        file = sys.argv[1]
-        output_file = sys.argv[2]
-
+        file = args.capture_file
+        output_file = args.output_file
         dataset = CaptureDataset(file, all_frames=False)
+        if not dataset.aligned_frames_gaze or not dataset.aligned_frames_eyes_closed:
+            parser.exit(1, "Calibration requires both gaze and blink frames.\n")
 
-        train_dataset = dataset
-        train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True, num_workers=0)
+        label_sizes = [3]
+        exprs = ["EyeY", "EyeX", "EyeLid"]
+        expression_counts = {
+            "neutral": len(dataset.aligned_frames_expression_neutral),
+            "squint": len(dataset.aligned_frames_eyes_squinted),
+            "widen": len(dataset.aligned_frames_eyes_wide),
+            "brow": len(dataset.aligned_frames_brow_raised),
+        }
+        print("Labeled expression frames: " +
+              ", ".join(f"{name}={count}" for name, count in expression_counts.items()), flush=True)
+        missing_expressions = [name for name, count in expression_counts.items() if not count]
+        if not missing_expressions:
+            label_sizes.extend((2, 1))
+            exprs.extend(("EyeWiden", "EyeSquint", "EyeBrow"))
+        elif args.require_expressions:
+            parser.exit(1, f"Full expression training needs labeled frames for: {', '.join(missing_expressions)}.\n")
 
         trained_model_L, trained_model_R, epoch_losses, batch_losses = train_model(
-            trained_model_L,
-            trained_model_R,
+            [MicroChad(out_count=size) for size in label_sizes],
+            [MicroChad(out_count=size) for size in label_sizes],
             None,
             dataset,
             file,
+            device,
             num_epochs=EPOCHS,
             lr=0.001,
             class_step=True, 
@@ -1559,7 +1609,7 @@ if __name__ == "__main__":
             e_add = 0,
             e_total = EPOCHS,
             lrs=[0.001, 1e-4, 1e-4],
-            label_sizes=[3, 2, 1],
+            label_sizes=label_sizes,
             aug_levels=[0, 2, 2]
         )
 
@@ -1583,6 +1633,7 @@ if __name__ == "__main__":
             output_file,
             export_params=True,
             opset_version=18,
+            external_data=False,
             do_constant_folding=True,
             input_names=['input'],
             output_names=['output'],
@@ -1598,7 +1649,6 @@ if __name__ == "__main__":
         #model3 = [routine_widen, routine_squint]
         #model4 = [routine_brow_angry]
 
-        exprs = ['EyeY', 'EyeX', 'EyeLid', 'EyeWiden', 'EyeSquint', 'EyeBrow']
         all_names = ['right' + e for e in exprs] + ['left' + e for e in exprs]
 
         # add metadata
@@ -1609,7 +1659,7 @@ if __name__ == "__main__":
         meta_prop.value = names_json
         onnx.save(model, output_file)
 
-        print("Model exported to ONNX: " + sys.argv[2], flush=True)
+        print("Model exported to ONNX: " + output_file, flush=True)
         print("\nTraining completed successfully!\n", flush=True)
 
     main()
